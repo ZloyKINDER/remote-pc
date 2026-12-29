@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from remotepc.config import HostConfig, decode_password, encode_password
 
@@ -54,6 +56,24 @@ class ConfigTests(unittest.TestCase):
         encoded = encode_password("пароль-123")
         self.assertEqual(decode_password(encoded), "пароль-123")
         self.assertEqual(decode_password(""), "")
+
+    def test_save_retries_transient_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "remote-pc.json"
+            real_replace = os.replace
+            attempts = 0
+
+            def flaky_replace(src, dst):
+                nonlocal attempts
+                attempts += 1
+                if attempts < 3:
+                    raise PermissionError("file is briefly locked")
+                return real_replace(src, dst)
+
+            with patch("remotepc.config.os.replace", side_effect=flaky_replace):
+                HostConfig(password="secret-12345", port=9123).save(path)
+            self.assertEqual(attempts, 3)
+            self.assertEqual(HostConfig.load(path).port, 9123)
 
     def test_validation(self):
         self.assertIsNotNone(HostConfig(password="123").validate())

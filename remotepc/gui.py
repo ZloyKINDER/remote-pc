@@ -750,7 +750,8 @@ class HostApp:
             return None
         return cfg
 
-    def _save(self) -> HostConfig | None:
+    def _persist_form(self) -> HostConfig | None:
+        """Save only the form to disk, without requiring elevation."""
         cfg = self._read_form()
         if cfg is None:
             return None
@@ -759,20 +760,48 @@ class HostApp:
         except OSError as exc:
             messagebox.showerror("RemotePC", f"Не удалось сохранить конфиг:\n{exc}")
             return None
+        self.config = cfg
+        self._append_log("INFO", f"Конфиг сохранён: {self.config_path}")
+        return cfg
+
+    def _save(self) -> HostConfig | None:
+        cfg = self._persist_form()
+        if cfg is None:
+            return None
         want_admin = cfg.start_with_windows and cfg.run_as_admin
         admin_installed = admin_task.is_installed()
-        if want_admin and not admin_installed:
+        admin_current = admin_installed and admin_task.task_matches(self.config_path)
+        was_installed = admin_installed
+        if want_admin and (not admin_installed or not admin_current):
             self._set_status("Автозапуск: подтвердите UAC…", "#ffc46b")
             self.root.update()
             ok, error = admin_task.run_elevated("install", self.config_path)
             if ok:
                 admin_installed = True
-                self._append_log("INFO", "Задача администратора создана.")
+                self._append_log(
+                    "INFO",
+                    "Задача администратора обновлена."
+                    if was_installed
+                    else "Задача администратора создана.",
+                )
             else:
+                # Keep the non-admin settings even if UAC was cancelled.  Do
+                # not leave run_as_admin=True behind when the task was not
+                # installed: that made the checkbox look saved while the real
+                # autostart silently fell back to a non-elevated launch.
+                admin_installed = False
+                cfg.run_as_admin = False
+                self.var_run_as_admin.set(False)
+                try:
+                    cfg.save(self.config_path)
+                    self.config = cfg
+                except OSError:
+                    pass
                 messagebox.showwarning(
                     "RemotePC",
                     "Не удалось создать задачу с правами администратора:\n"
-                    f"{error}\n\nБудет включён обычный автозапуск без прав администратора.",
+                    f"{error}\n\nОстальные настройки сохранены. "
+                    "Будет включён обычный автозапуск без прав администратора.",
                 )
                 self._append_log("WARNING", f"Задача администратора не создана: {error}")
 
@@ -813,9 +842,16 @@ class HostApp:
                     "INFO",
                     "Автозапуск Windows включён." if cfg.start_with_windows else "Автозапуск Windows выключен.",
                 )
-        self._set_status("Остановлен", MUTED)
+        if self.running:
+            self._set_status("Работает", ACCENT)
+            self.status_label.configure(fg=ACCENT)
+            self._append_log(
+                "INFO",
+                "Настройки сохранены. Для применения остановите и снова запустите сервер.",
+            )
+        else:
+            self._set_status("Остановлен", MUTED)
         self.config = cfg
-        self._append_log("INFO", f"Конфиг сохранён: {self.config_path}")
         return cfg
 
     def _install_log_handler(self) -> None:
@@ -895,7 +931,11 @@ class HostApp:
         self.stop_btn.state(["!disabled"])
         self.open_btn.state(["!disabled"])
         self.copy_btn.state(["!disabled"])
-        self._set_fields_enabled(False)
+        # Settings can still be edited and saved while the server is running.
+        # They are applied after the next Stop/Start; the running config keeps
+        # using the values it was started with.
+        self._set_fields_enabled(True)
+        self.save_btn.state(["!disabled"])
         self._append_log("INFO", "Сервер запущен.")
         if info.get("fingerprint"):
             self._append_log("INFO", f"Сертификат: {info['fingerprint']}")
@@ -928,12 +968,13 @@ class HostApp:
         self._append_log("INFO", "Сервер остановлен.")
 
     def _set_running(self, starting: bool) -> None:
-        # Keep fields locked while starting/running; enabled only when idle.
+        # Lock the form only while the server is starting.  Once it is up,
+        # settings remain editable and can be saved; they apply after restart.
         running = starting or self.running
         self.start_btn.state(["disabled"] if running else ["!disabled"])
         self.stop_btn.state(["!disabled"] if self.runtime is not None else ["disabled"])
-        self.save_btn.state(["disabled"] if running else ["!disabled"])
-        self._set_fields_enabled(not running)
+        self.save_btn.state(["disabled"] if starting else ["!disabled"])
+        self._set_fields_enabled(not starting)
         if not running:
             self.open_btn.state(["disabled"])
             self.copy_btn.state(["disabled"])
@@ -980,6 +1021,9 @@ class HostApp:
         if self.runtime is not None:
             if not messagebox.askyesno("RemotePC", "Остановить сервер и выйти?"):
                 return
+            # Keep edits made while the server was running.  Write only the
+            # config here: closing the window must not require another UAC.
+            self._persist_form()
             # Block briefly so ffmpeg/session cleanup is not lost when the
             # process exits.  This is a deliberate exception to the async GUI.
             self.runtime.stop()

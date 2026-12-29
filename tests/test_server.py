@@ -150,14 +150,37 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 reply = await authenticate(ws, "wrong-password")
                 self.assertEqual(reply["type"], "auth_fail")
 
-    async def test_second_viewer_is_rejected(self):
+    async def test_new_viewer_replaces_old(self):
         async with ClientSession() as session:
             async with session.ws_connect(self.http.make_url("/ws")) as first:
                 first_reply = await authenticate(first, "secret-123")
                 self.assertEqual(first_reply["type"], "auth_ok")
+                await first.send_json({"type": "view", "monitor": first_reply["monitors"][0]["id"]})
                 async with session.ws_connect(self.http.make_url("/ws")) as second:
                     second_reply = await authenticate(second, "secret-123")
-                    self.assertEqual(second_reply["type"], "busy")
+                    self.assertEqual(second_reply["type"], "auth_ok")
+
+                    # The old viewer is disconnected, not left blocking future
+                    # connections with a "busy" answer.
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        msg = await first.receive(timeout=10)
+                        if msg.type == WSMsgType.CLOSE:
+                            break
+                    self.assertEqual(first.close_code, 4010)
+
+                    await second.send_json({"type": "view", "monitor": second_reply["monitors"][0]["id"]})
+                    deadline = time.monotonic() + 10
+                    frame = None
+                    while time.monotonic() < deadline:
+                        msg = await second.receive(timeout=10)
+                        if msg.type == WSMsgType.BINARY:
+                            header = unpack_header(msg.data)
+                            if header and header["codec"] == "audio":
+                                continue
+                            frame = msg.data
+                            break
+                    self.assertIsNotNone(frame)
 
     async def test_foreign_origin_is_rejected(self):
         async with ClientSession() as session:

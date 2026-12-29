@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from remotepc import admin_task, autostart
 
@@ -36,6 +37,15 @@ class AutostartTests(unittest.TestCase):
         self.assertIn("remote-pc-gui.pyw", xml)
         custom = admin_task.task_xml(Path("C:/other/remote-pc.json"))
         self.assertEqual(custom.count("--config"), 1)
+
+    def test_task_matches_detects_moved_installation(self):
+        config = Path("C:/other/remote-pc.json")
+        expected = admin_task.task_xml(config)
+        with patch.object(admin_task, "_installed_task_xml", return_value=expected):
+            self.assertTrue(admin_task.task_matches(config))
+        stale = expected.replace("remote-pc-gui.pyw", "old-remote-pc-gui.pyw")
+        with patch.object(admin_task, "_installed_task_xml", return_value=stale):
+            self.assertFalse(admin_task.task_matches(config))
 
 
 if __name__ == "__main__":

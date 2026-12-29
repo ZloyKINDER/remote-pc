@@ -124,6 +124,7 @@ class RemotePCServer:
         self.hostname = socket.gethostname()
         self._active: ViewerSession | None = None
         self._active_lock = asyncio.Lock()
+        self._switch_lock = asyncio.Lock()
         self._auth_failures: dict[str, collections.deque[float]] = {}
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture")
         self._shutting_down = False
@@ -248,15 +249,39 @@ class RemotePCServer:
 
             self._clear_failures(peer)
 
-            async with self._active_lock:
-                if self._active is not None and not self._active.closed:
-                    await ws.send_json(
-                        {"type": "busy", "message": "К этому компьютеру уже подключён другой пользователь."}
+            # A new authenticated viewer always wins.  This also recovers from
+            # half-dead sessions whose TCP connection is gone but which have
+            # not been cleaned up yet; previously they blocked every reconnect
+            # with "already connected".
+            async with self._switch_lock:
+                async with self._active_lock:
+                    replaced = self._active
+                    self._active = None
+                if replaced is not None:
+                    log.info(
+                        "replacing viewer %s with new connection from %s",
+                        replaced.peer,
+                        peer,
                     )
-                    await ws.close(code=4009, message="busy")
-                    return ws
+                    try:
+                        await asyncio.wait_for(
+                            replaced.close(
+                                notify=True,
+                                code=4010,
+                                message="Сеанс заменён новым подключением",
+                            ),
+                            timeout=10.0,
+                        )
+                    except asyncio.TimeoutError:
+                        log.warning(
+                            "timed out stopping previous viewer %s; continuing",
+                            replaced.peer,
+                        )
+                    except Exception:
+                        log.debug("failed to close previous viewer", exc_info=True)
                 session = ViewerSession(self, ws, peer)
-                self._active = session
+                async with self._active_lock:
+                    self._active = session
 
             await ws.send_json(
                 {
@@ -384,7 +409,12 @@ class ViewerSession:
         except Exception:
             log.debug("audio sender stopped", exc_info=True)
 
-    async def close(self, notify: bool = False) -> None:
+    async def close(
+        self,
+        notify: bool = False,
+        code: int = 1001,
+        message: str = "server shutdown",
+    ) -> None:
         if self.closed:
             return
         self.closed = True
@@ -429,7 +459,7 @@ class ViewerSession:
         await self.server._detach(self)
         if notify:
             try:
-                await self.ws.close(code=1001, message="server shutdown")
+                await self.ws.close(code=code, message=message)
             except Exception:
                 pass
         if self.frames_sent:

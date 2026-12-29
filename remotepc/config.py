@@ -13,6 +13,7 @@ import ctypes
 import json
 import os
 import sys
+import time
 from dataclasses import asdict, dataclass
 from ctypes import wintypes
 from pathlib import Path
@@ -222,11 +223,25 @@ class HostConfig:
         data["version"] = CONFIG_VERSION
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        last_error: PermissionError | None = None
+        for delay in (0.0, 0.05, 0.2, 0.5):
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                # OneDrive, antivirus or an open editor can hold the file for
+                # a moment.  Retry before reporting that settings were lost.
+                last_error = exc
+                if delay:
+                    time.sleep(delay)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        assert last_error is not None
+        raise last_error
 
     def validate(self) -> str | None:
         if not self.password or len(self.password) < 6:

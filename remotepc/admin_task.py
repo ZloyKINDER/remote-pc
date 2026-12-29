@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import html
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,50 @@ def is_installed() -> bool:
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _xml_text(xml: str, tag: str) -> str:
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", xml, re.DOTALL)
+    return html.unescape(match.group(1).strip()) if match else ""
+
+
+def _task_fields(xml: str) -> tuple[str, str, str]:
+    return (
+        _xml_text(xml, "Command"),
+        _xml_text(xml, "Arguments"),
+        _xml_text(xml, "WorkingDirectory"),
+    )
+
+
+def _installed_task_xml() -> str:
+    try:
+        result = subprocess.run(
+            ["schtasks.exe", "/Query", "/TN", TASK_NAME, "/XML"],
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0 or not result.stdout:
+        return ""
+    try:
+        # schtasks writes its XML using the ANSI code page (cp1251 on a
+        # Russian Windows), not UTF-8 and not the console OEM code page.
+        return result.stdout.decode("mbcs", errors="replace")
+    except LookupError:
+        return result.stdout.decode("utf-8", errors="replace")
+
+
+def task_matches(config_path: Path | None = None) -> bool:
+    """Return True if the installed task points at this installation."""
+    installed = _installed_task_xml()
+    if not installed:
+        return False
+    expected = task_xml(config_path)
+    installed_fields = tuple(value.casefold() for value in _task_fields(installed))
+    expected_fields = tuple(value.casefold() for value in _task_fields(expected))
+    return bool(installed_fields[0]) and installed_fields == expected_fields
 
 
 def _run_schtasks(args: list[str]) -> subprocess.CompletedProcess:
